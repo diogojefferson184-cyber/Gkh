@@ -1,0 +1,167 @@
+name: nanovgfix2
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.1
+      - name: Criar projeto
+        run: |
+          set -e
+          mkdir -p proj && cd proj
+          cat > 'build.gradle' <<'NVFIX_EOF'
+          plugins { id 'fabric-loom' version '1.17.13' }
+
+          version = project.mod_version
+          group = project.maven_group
+          base { archivesName = project.archives_base_name }
+          repositories { mavenCentral() }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings loom.officialMojangMappings()
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+
+          java { toolchain.languageVersion = JavaLanguageVersion.of(21) }
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+              options.release = 21
+          }
+          NVFIX_EOF
+          cat > 'gradle.properties' <<'NVFIX_EOF'
+          org.gradle.jvmargs=-Xmx3G
+          minecraft_version=1.21.11
+          loader_version=0.19.5
+          mod_version=1.0.1
+          maven_group=com.example.nanovgfix
+          archives_base_name=nanovgfix
+          NVFIX_EOF
+          cat > 'settings.gradle' <<'NVFIX_EOF'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'nanovgfix'
+          NVFIX_EOF
+          mkdir -p 'src/main/java/com/example/nanovgfix'
+          cat > 'src/main/java/com/example/nanovgfix/Fix.java' <<'NVFIX_EOF'
+          package com.example.nanovgfix;
+
+          import net.fabricmc.loader.api.entrypoint.PreLaunchEntrypoint;
+
+          import java.io.File;
+          import java.io.InputStream;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.nio.file.Paths;
+          import java.nio.file.StandardCopyOption;
+
+          public class Fix implements PreLaunchEntrypoint {
+              private static final String[] LIBS = {"ld-linux-aarch64.so.1", "libc.so.6", "libm.so.6"};
+
+              @Override
+              public void onPreLaunch() {
+                  try {
+                      String arch = System.getProperty("os.arch", "").toLowerCase();
+                      boolean android = new File("/system/build.prop").exists() || new File("/system/bin/app_process64").exists();
+                      if (!android || !(arch.contains("aarch64") || arch.contains("arm64"))) {
+                          log("nao e Android arm64, nada a fazer");
+                          return;
+                      }
+                      Path dir = Paths.get(System.getProperty("java.io.tmpdir", "/data/local/tmp"), "nanovgfix");
+                      Files.createDirectories(dir);
+                      for (String name : LIBS) {
+                          Path p = dir.resolve(name);
+                          try (InputStream in = Fix.class.getResourceAsStream("/natives/" + name)) {
+                              if (in == null) {
+                                  log("faltando no jar: " + name);
+                                  continue;
+                              }
+                              Files.copy(in, p, StandardCopyOption.REPLACE_EXISTING);
+                          }
+                          p.toFile().setReadable(true, false);
+                          p.toFile().setExecutable(true, false);
+                          System.load(p.toAbsolutePath().toString());
+                          log("carregada " + name);
+                      }
+                  } catch (Throwable t) {
+                      log("erro: " + t);
+                  }
+              }
+
+              private static void log(String s) {
+                  System.out.println("[nanovgfix] " + s);
+              }
+          }
+          NVFIX_EOF
+          mkdir -p 'src/main/resources'
+          cat > 'src/main/resources/fabric.mod.json' <<'NVFIX_EOF'
+          {
+            "schemaVersion": 1,
+            "id": "nanovgfix",
+            "version": "${version}",
+            "name": "NanoVG Android Fix",
+            "description": "Carrega bibliotecas de compatibilidade (libm.so.6, libc.so.6) pra liblwjgl_nanovg.so funcionar no Android.",
+            "license": "MIT",
+            "environment": "client",
+            "entrypoints": { "preLaunch": [ "com.example.nanovgfix.Fix" ] },
+            "depends": { "fabricloader": ">=0.19.0", "java": ">=21" }
+          }
+          NVFIX_EOF
+      - name: Compilar bibliotecas de compatibilidade (arm64)
+        working-directory: proj
+        run: |
+          set -e
+          mkdir -p src/main/resources/natives
+          cd src/main/resources/natives
+          cat > empty.c <<'CEOF'
+          int nanovgfix_stub;
+          CEOF
+          cat > libc_stub.c <<'CEOF'
+          extern void* fopen(const char*, const char*);
+          unsigned long __stack_chk_guard = 0x595e9fbd94fda766UL;
+          void* fopen64(const char* p, const char* m) { return fopen(p, m); }
+          CEOF
+          NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          if [ -x "$CC" ]; then
+            echo "usando NDK: $CC"
+            $CC -shared -fPIC -fno-builtin empty.c -o libm.so.6 -Wl,-soname,libm.so.6 -Wl,--no-as-needed -lm
+            $CC -shared -fPIC -fno-builtin libc_stub.c -o libc.so.6 -Wl,-soname,libc.so.6 -Wl,--no-as-needed -lc
+            $CC -shared -fPIC -fno-builtin empty.c -o ld-linux-aarch64.so.1 -Wl,-soname,ld-linux-aarch64.so.1
+          else
+            echo "NDK nao encontrado, usando gcc cruzado"
+            sudo apt-get update -y
+            sudo apt-get install -y gcc-aarch64-linux-gnu
+            aarch64-linux-gnu-gcc -shared -fPIC -nostdlib -fno-builtin empty.c -o libm.so.6 -Wl,-soname,libm.so.6
+            aarch64-linux-gnu-gcc -shared -fPIC -nostdlib -fno-builtin libc_stub.c -o libc.so.6 -Wl,-soname,libc.so.6
+            aarch64-linux-gnu-gcc -shared -fPIC -nostdlib -fno-builtin empty.c -o ld-linux-aarch64.so.1 -Wl,-soname,ld-linux-aarch64.so.1
+          fi
+          rm -f empty.c libc_stub.c
+          ls -l
+          for n in *; do readelf -d $n | grep -E "SONAME|NEEDED" || true; done
+          readelf --dyn-syms libc.so.6 | grep -E "__stack_chk_guard|fopen64"
+      - name: Compilar mod
+        working-directory: proj
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nanovgfix2
+          path: proj/build/libs/nanovgfix-*.jar
